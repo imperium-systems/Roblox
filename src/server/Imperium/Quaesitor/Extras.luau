@@ -1,57 +1,30 @@
 --!strict
 -- Quaesitor extras: what a game adds to a character on top of the avatar (a vest, a
--- helmet, a weapon in hand or on the back...), whatever system adds it (ACS in any
--- version, another weapon kit, plain scripts).
+-- helmet, a weapon in hand or on the back, a grenade...), whatever system adds it (ACS in
+-- any version, another weapon kit, plain scripts).
 -- Nothing here knows those systems: a tracker notes the parts present when the avatar has
 -- loaded (the base), and every part added afterwards is an extra, grouped by the child of
--- the character that holds it ("HK416", "PlateCarrier"...). The shape of each group is
--- copied as plain data (size, colour, material, mesh, decals, position against the body
--- part it is attached to), so a replay can rebuild it on another server, days later.
--- For an NPC there is no avatar: every visible part is copied, against its root part.
---
--- Limits: SurfaceAppearance textures cannot be recreated by a script, and unions come back
--- as plain blocks of the same size and colour.
+-- the character that holds it ("HK416", "PlateCarrier", "M67"...).
+-- Each group is kept two ways:
+--   geometry  plain data saved with the case: name, size, colour, material, mesh, decals
+--             and position of every part against the root part. Positions are taken
+--             against the root, not the hand or torso, because weapon kits pose the arms
+--             themselves: the item stays where it was, whatever the replayed arms do.
+--   clones    a copy of the real item, kept on this server for a while, so a replay here
+--             shows it exactly (meshes, textures, unions).
+-- Appearance rebuilds a group from its clone, else from a model of the same name and
+-- parts found in the game, else from the plain data.
+-- For an NPC there is no avatar: all its parts are extras.
 
 local Extras = {}
 
 local MAX_PARTS_GROUP = 150 -- parts copied per group
-local CAPTURE_DELAY = 1 -- seconds after a group appears: its welds are in place by then
+local CAPTURE_DELAY = 1.5 -- seconds after a group appears: its welds and pose are set by then
 local RECAPTURE_GAP = 5 -- seconds between two copies of the same group
-
--- Body parts of R15 and R6 avatars: the only places an extra can be attached to on a
--- rebuilt avatar.
-local LIMBS: { [string]: boolean } = {}
-for _, name in
-	{
-		"HumanoidRootPart",
-		"Head",
-		"UpperTorso",
-		"LowerTorso",
-		"LeftUpperArm",
-		"LeftLowerArm",
-		"LeftHand",
-		"RightUpperArm",
-		"RightLowerArm",
-		"RightHand",
-		"LeftUpperLeg",
-		"LeftLowerLeg",
-		"LeftFoot",
-		"RightUpperLeg",
-		"RightLowerLeg",
-		"RightFoot",
-		"Torso",
-		"Left Arm",
-		"Right Arm",
-		"Left Leg",
-		"Right Leg",
-	}
-do
-	LIMBS[name] = true
-end
-Extras.LIMBS = LIMBS
 
 export type PartData = { [string]: any }
 export type Geometry = { [string]: { PartData } } -- group name -> parts
+export type Clones = { [string]: Instance } -- group name -> copy of the real item
 
 export type Tracker = {
 	character: Model,
@@ -62,6 +35,7 @@ export type Tracker = {
 	key: string, -- group names, sorted, one per line
 	dirty: boolean,
 	geometry: Geometry,
+	clones: Clones,
 	captured: { [string]: number }, -- group -> os.clock() of the last copy
 	connections: { RBXScriptConnection },
 }
@@ -74,13 +48,18 @@ local function vector(v: Vector3): { number }
 	return { round(v.X, 0.001), round(v.Y, 0.001), round(v.Z, 0.001) }
 end
 
--- The child of the character (or of a base part) that holds a part: its group.
-local function groupOf(tracker: Tracker, part: Instance): string
+-- The child of the character (or of a base part) that holds a part: the group's item.
+local function itemOf(tracker: Tracker, part: Instance): Instance
 	local node = part
 	while node.Parent and node.Parent ~= tracker.character and not tracker.base[node.Parent] do
 		node = node.Parent
 	end
-	return node.Name
+	return node
+end
+
+local function rootOf(character: Model): BasePart?
+	local root = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+	return if root and root:IsA("BasePart") then root else nil
 end
 
 -- Copying ------------------------------------------------------------------------------
@@ -105,18 +84,17 @@ local function decalsOf(part: BasePart): { any }?
 	return if #list > 0 then list else nil
 end
 
-local function partData(part: BasePart, ref: BasePart): PartData?
-	if part.Transparency >= 1 then
-		return nil
-	end
-	local relative = ref.CFrame:ToObjectSpace(part.CFrame)
+-- Invisible parts are kept too: their names and places anchor the real item when it is
+-- found again (a grenade's handle is often invisible).
+local function partData(part: BasePart, root: BasePart): PartData
+	local relative = root.CFrame:ToObjectSpace(part.CFrame)
 	local components = { relative:GetComponents() }
 	for i, value in components do
 		components[i] = round(value, 0.001)
 	end
 	local data: PartData = {
 		n = part.Name,
-		r = ref.Name,
+		r = root.Name,
 		s = vector(part.Size),
 		cf = components,
 		c = part.Color:ToHex(),
@@ -151,62 +129,34 @@ local function partData(part: BasePart, ref: BasePart): PartData?
 	return data
 end
 
--- The body part a group is attached to: through a weld when there is one, else the
--- nearest body part.
-local function referenceOf(tracker: Tracker, group: { BasePart }): BasePart?
-	local character = tracker.character
-	if tracker.npc then
-		local root = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
-		return if root and root:IsA("BasePart") then root else nil
-	end
-	local inGroup: { [BasePart]: boolean } = {}
-	for _, part in group do
-		inGroup[part] = true
-	end
-	local function limb(part: Instance?): BasePart?
-		if part and part:IsA("BasePart") and part.Parent == character and LIMBS[part.Name] then
-			return part
-		end
+-- A copy of the real item, without anything that could run or make a sound.
+local function cloneOf(item: Instance): Instance?
+	local archivable = item.Archivable
+	item.Archivable = true
+	local ok, clone = pcall(item.Clone, item)
+	item.Archivable = archivable
+	if not ok or not clone then
 		return nil
 	end
-	for _, joint in character:GetDescendants() do
-		local a, b
-		if joint:IsA("JointInstance") then
-			a, b = joint.Part0, joint.Part1
-		elseif joint:IsA("WeldConstraint") then
-			a, b = joint.Part0, joint.Part1
-		end
-		if a and b then
-			if inGroup[a :: BasePart] and limb(b) then
-				return limb(b)
-			elseif inGroup[b :: BasePart] and limb(a) then
-				return limb(a)
-			end
+	for _, descendant in clone:GetDescendants() do
+		if descendant:IsA("LuaSourceContainer") or descendant:IsA("Sound") then
+			descendant:Destroy()
 		end
 	end
-	local center = group[1].Position
-	local best: BasePart? = nil
-	local bestDistance = math.huge
-	for _, child in character:GetChildren() do
-		local part = limb(child)
-		if part and part.Name ~= "HumanoidRootPart" then
-			local distance = (part.Position - center).Magnitude
-			if distance < bestDistance then
-				best, bestDistance = part, distance
-			end
-		end
-	end
-	return best
+	return clone
 end
 
 local function capture(tracker: Tracker, name: string)
-	if not tracker.character.Parent then
+	local root = rootOf(tracker.character)
+	if not tracker.character.Parent or not root then
 		return
 	end
 	local group: { BasePart } = {}
+	local item: Instance? = nil
 	for part, groupName in tracker.parts do
 		if groupName == name and part.Parent then
 			table.insert(group, part)
+			item = item or itemOf(tracker, part)
 			if #group >= MAX_PARTS_GROUP then
 				break
 			end
@@ -215,19 +165,23 @@ local function capture(tracker: Tracker, name: string)
 	if #group == 0 then
 		return
 	end
-	local ref = referenceOf(tracker, group)
-	if not ref then
-		return
-	end
 	local list = {}
 	for _, part in group do
-		local data = partData(part, ref)
-		if data then
-			table.insert(list, data)
-		end
+		table.insert(list, partData(part, root))
 	end
 	tracker.geometry[name] = list
 	tracker.captured[name] = os.clock()
+
+	if item then
+		local clone = cloneOf(item)
+		if clone then
+			local old = tracker.clones[name]
+			tracker.clones[name] = clone
+			if old then
+				old:Destroy()
+			end
+		end
+	end
 end
 
 local function scheduleCapture(tracker: Tracker, name: string)
@@ -250,7 +204,7 @@ local function add(tracker: Tracker, instance: Instance)
 	if instance.Name == "HumanoidRootPart" and instance.Parent == tracker.character then
 		return
 	end
-	local name = groupOf(tracker, instance)
+	local name = itemOf(tracker, instance).Name
 	tracker.parts[instance] = name
 	tracker.counts[name] = (tracker.counts[name] or 0) + 1
 	tracker.dirty = true
@@ -269,7 +223,7 @@ local function remove(tracker: Tracker, instance: Instance)
 end
 
 -- The parts present now become the base (the avatar); everything else is an extra.
--- An NPC has no base: all its visible parts are copied.
+-- An NPC has no base: all its parts are extras.
 function Extras.setBase(tracker: Tracker)
 	table.clear(tracker.base)
 	table.clear(tracker.parts)
@@ -287,7 +241,7 @@ function Extras.setBase(tracker: Tracker)
 	end
 end
 
-function Extras.track(character: Model, npc: boolean, geometry: Geometry?): Tracker
+function Extras.track(character: Model, npc: boolean, geometry: Geometry, clones: Clones): Tracker
 	local tracker: Tracker = {
 		character = character,
 		npc = npc,
@@ -296,7 +250,8 @@ function Extras.track(character: Model, npc: boolean, geometry: Geometry?): Trac
 		counts = {},
 		key = "",
 		dirty = true,
-		geometry = geometry or {},
+		geometry = geometry,
+		clones = clones,
 		captured = {},
 		connections = {},
 	}
@@ -323,6 +278,14 @@ function Extras.stop(tracker: Tracker)
 	table.clear(tracker.connections)
 end
 
+-- Destroys the copies of real items kept for a player or NPC.
+function Extras.dropClones(clones: Clones)
+	for _, clone in clones do
+		clone:Destroy()
+	end
+	table.clear(clones)
+end
+
 -- Groups present now, sorted, one per line ("" for none).
 function Extras.keyOf(tracker: Tracker): string
 	if tracker.dirty then
@@ -337,7 +300,7 @@ function Extras.keyOf(tracker: Tracker): string
 	return tracker.key
 end
 
--- Copies again the groups present now, for a case being frozen.
+-- Copies again the groups present now, for a case being frozen: their latest pose.
 function Extras.refresh(tracker: Tracker)
 	for name in tracker.counts do
 		pcall(capture, tracker, name)

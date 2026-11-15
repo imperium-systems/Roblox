@@ -109,6 +109,7 @@ local looks: { [number]: Appearance.Look } = {}
 -- while after they leave like the avatar.
 local trackers: { [number]: Extras.Tracker } = {}
 local geometry: { [number]: Extras.Geometry } = {}
+local clones: { [number]: Extras.Clones } = {}
 local lastLictorCase: { [number]: number } = {}
 
 -- NPCs: models with a Humanoid that are not players, given ids below -NPC_BASE so they
@@ -228,6 +229,10 @@ local function forgetLater(id: number, isGone: () -> boolean)
 		if isGone() then
 			looks[id] = nil
 			geometry[id] = nil
+			if clones[id] then
+				Extras.dropClones(clones[id])
+				clones[id] = nil
+			end
 			names[id] = nil
 		end
 	end)
@@ -250,11 +255,12 @@ end
 local function watchPlayer(player: Player)
 	local id = player.UserId
 	geometry[id] = geometry[id] or {}
+	clones[id] = clones[id] or {}
 	local function onCharacter(character: Model)
 		if trackers[id] then
 			Extras.stop(trackers[id])
 		end
-		trackers[id] = Extras.track(character, false, geometry[id])
+		trackers[id] = Extras.track(character, false, geometry[id], clones[id])
 		local humanoid = character:WaitForChild("Humanoid", 10)
 		if humanoid and humanoid:IsA("Humanoid") then
 			onDied(humanoid, id, player.Name)
@@ -295,7 +301,8 @@ local function registerNpc(model: Model)
 	names[id] = model.Name
 	looks[id] = { rig = "NPC" }
 	geometry[id] = {}
-	trackers[id] = Extras.track(model, true, geometry[id])
+	clones[id] = {}
+	trackers[id] = Extras.track(model, true, geometry[id], clones[id])
 	onDied(humanoid, id, model.Name)
 	model.AncestryChanged:Connect(function()
 		if not model:IsDescendantOf(workspace) then
@@ -459,16 +466,10 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 		})
 	end
 
-	-- Copies of the extras: those missing are taken now, if the character is still here.
+	-- Copies of the extras: those worn now are copied again, in their latest pose.
 	local tracker = trackers[id]
-	if tracker then
-		for _, extra in track.extras do
-			local copies = geometry[id]
-			if not (copies and copies[extra.name]) then
-				Extras.refresh(tracker)
-				break
-			end
-		end
+	if tracker and #track.extras > 0 then
+		Extras.refresh(tracker)
 	end
 	local copies = geometry[id]
 	for _, extra in track.extras do
@@ -816,7 +817,7 @@ function Quaesitor.ghosts(player: Player, id: number): (string?, number | string
 	end
 	local viewer = viewerOf(player)
 	dropGhosts(viewer)
-	local folder = Appearance.build(case)
+	local folder = Appearance.build(case, clones)
 	local count = #folder:GetChildren()
 	folder.Name = `ImperiumQuaesitorGhosts{HttpService:GenerateGUID(false)}`
 	folder.Parent = gui
