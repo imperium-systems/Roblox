@@ -1,8 +1,9 @@
 --!strict
 -- Quaesitor: investigations.
--- Keeps a rolling record of the last minutes on the server: the position, state, worn
--- accessories and tool in hand of each character (every quaesitor.interval seconds),
--- Lictor detections, deaths and staff actions.
+-- Keeps a rolling record of the last minutes on the server: the position, state, tool in
+-- hand and extras (what the game adds: vest, weapon... see Extras) of each character,
+-- players and NPCs (every quaesitor.interval seconds), Lictor detections, deaths and staff
+-- actions.
 -- When a report is sent (Tribune, player or bug) or a Lictor alert fires, keeps recording a
 -- few more seconds, then freezes the minutes before and the seconds after into a case file
 -- for the players involved (and the players around them, or everyone, per Lex) and stores
@@ -23,6 +24,7 @@ local Scriba = require(Imperium.Scriba)
 local Signum = require(Imperium.Signum)
 
 local Appearance = require(script.Appearance)
+local Extras = require(script.Extras)
 
 local logger = Scriba.scoped("Quaesitor")
 
@@ -44,8 +46,9 @@ local OTHERS = { none = true, nearby = true, all = true }
 
 -- One sample: { t, x, y, z, yaw (degrees), health, flags, tool, outfit }.
 -- In memory t is os.clock(), tool the name of the tool in hand and outfit the names of the
--- accessories worn. In a case t is seconds since the start of the case, tool an index in
--- track.tools (0 for none) and outfit an index in track.outfits.
+-- extras worn. In a case t is seconds since the start of the case, tool an index in
+-- track.tools (0 for none) and outfit an index in track.outfits, a list of indices in
+-- track.extras.
 type Sample = { any }
 
 type Frame = { t: number, players: { [number]: Sample } }
@@ -59,8 +62,8 @@ export type Event = {
 }
 
 -- role: "reporter" | "reported" | "suspect" for the players involved,
--- "nearby" | "other" for the players recorded with them.
-export type Person = { userId: number, name: string, role: string }
+-- "nearby" | "other" for the players and NPCs recorded with them.
+export type Person = { userId: number, name: string, role: string, npc: boolean? }
 
 export type Summary = {
 	id: number,
@@ -81,8 +84,8 @@ export type Summary = {
 export type Track = Person & {
 	samples: { Sample },
 	look: Appearance.Look?,
-	accessories: { string },
 	tools: { string },
+	extras: { { name: string, parts: { Extras.PartData } } },
 	outfits: { { number } },
 }
 
@@ -102,7 +105,18 @@ local events: { Event } = {}
 local names: { [number]: string } = {}
 -- Last known avatar of each player, kept a while after they leave.
 local looks: { [number]: Appearance.Look } = {}
+-- What the game added to each character (players and NPCs), and the copies of it, kept a
+-- while after they leave like the avatar.
+local trackers: { [number]: Extras.Tracker } = {}
+local geometry: { [number]: Extras.Geometry } = {}
 local lastLictorCase: { [number]: number } = {}
+
+-- NPCs: models with a Humanoid that are not players, given ids below -NPC_BASE so they
+-- never meet a UserId (Studio test players are -1, -2...).
+local NPC_BASE = 1_000_000
+local npcs: { [Model]: number } = {}
+local npcCount = 0
+local nextNpc = 0
 
 -- Cases waiting for the seconds after their trigger; saved at once if the server closes.
 type Pending = { finish: () -> () }
@@ -119,11 +133,10 @@ end
 
 -- Recording ----------------------------------------------------------------------------
 
-local function sampleOf(player: Player, now: number): Sample?
-	local character = player.Character
-	local root = character and character.PrimaryPart
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not character or not root or not humanoid then
+local function sampleOf(character: Model, id: number, now: number): Sample?
+	local root = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not root or not root:IsA("BasePart") or not humanoid then
 		return nil
 	end
 	local p = root.Position
@@ -138,7 +151,8 @@ local function sampleOf(player: Player, now: number): Sample?
 	if humanoid.FloorMaterial == Enum.Material.Air then
 		flags += AIRBORNE
 	end
-	local outfit, tool = Appearance.itemsOf(character)
+	local tracker = trackers[id]
+	local tool = character:FindFirstChildOfClass("Tool")
 	return {
 		now,
 		round1(p.X),
@@ -147,8 +161,8 @@ local function sampleOf(player: Player, now: number): Sample?
 		math.round(math.deg(math.atan2(-look.X, -look.Z))),
 		math.round(humanoid.Health),
 		flags,
-		tool,
-		outfit,
+		if tool then tool.Name else "",
+		if tracker then Extras.keyOf(tracker) else "",
 	}
 end
 
@@ -163,14 +177,30 @@ local function trim(now: number)
 	end
 end
 
+local unregisterNpc: (Model) -> ()
+
 local function recordFrame()
 	local now = os.clock()
 	local frame: Frame = { t = now, players = {} }
 	for _, player in Players:GetPlayers() do
 		names[player.UserId] = player.Name
-		local sample = sampleOf(player, now)
+		local character = player.Character
+		local sample = if character then sampleOf(character, player.UserId, now) else nil
 		if sample then
 			frame.players[player.UserId] = sample
+		end
+	end
+	if Lex.get("quaesitor.npcs") then
+		for model, id in table.clone(npcs) do
+			-- A character can look like an NPC for a moment while it spawns.
+			if Players:GetPlayerFromCharacter(model) then
+				unregisterNpc(model)
+				continue
+			end
+			local sample = sampleOf(model, id, now)
+			if sample then
+				frame.players[id] = sample
+			end
 		end
 	end
 	table.insert(frames, frame)
@@ -192,27 +222,127 @@ local function rememberLook(player: Player)
 	end
 end
 
-local function watchDeaths(player: Player)
-	local function onCharacter(character: Model)
-		local humanoid = character:WaitForChild("Humanoid", 10)
-		if not humanoid or not humanoid:IsA("Humanoid") then
-			return
+-- Forgets a player or NPC gone for longer than a case can look back.
+local function forgetLater(id: number, isGone: () -> boolean)
+	task.delay(Lex.get("quaesitor.window") + Lex.get("quaesitor.after") + 60, function()
+		if isGone() then
+			looks[id] = nil
+			geometry[id] = nil
+			names[id] = nil
 		end
-		humanoid.Died:Connect(function()
-			-- Classic convention of weapons: an ObjectValue "creator" pointing to the killer.
-			local creator = humanoid:FindFirstChild("creator")
-			local killer = if creator and creator:IsA("ObjectValue") then creator.Value else nil
-			if killer and killer:IsA("Player") and killer ~= player then
-				addEvent("death", { player.UserId, killer.UserId }, `{player.Name} killed by {killer.Name}`)
-			else
-				addEvent("death", { player.UserId }, `{player.Name} died`)
-			end
-		end)
+	end)
+end
+
+local function onDied(humanoid: Humanoid, id: number, name: string)
+	humanoid.Died:Connect(function()
+		-- Classic convention of weapons: an ObjectValue "creator" pointing to the killer.
+		local creator = humanoid:FindFirstChild("creator")
+		local killer = if creator and creator:IsA("ObjectValue") then creator.Value else nil
+		if killer and killer:IsA("Player") and killer.UserId ~= id then
+			addEvent("death", { id, killer.UserId }, `{name} killed by {killer.Name}`)
+		else
+			addEvent("death", { id }, `{name} died`)
+		end
+	end)
+end
+
+-- Deaths, avatar and extras of a player, character after character.
+local function watchPlayer(player: Player)
+	local id = player.UserId
+	geometry[id] = geometry[id] or {}
+	local function onCharacter(character: Model)
+		if trackers[id] then
+			Extras.stop(trackers[id])
+		end
+		trackers[id] = Extras.track(character, false, geometry[id])
+		local humanoid = character:WaitForChild("Humanoid", 10)
+		if humanoid and humanoid:IsA("Humanoid") then
+			onDied(humanoid, id, player.Name)
+		end
 	end
 	if player.Character then
 		task.spawn(onCharacter, player.Character)
 	end
 	player.CharacterAdded:Connect(onCharacter)
+	-- Once the avatar has loaded, what is there is the avatar; what comes later is extra.
+	player.CharacterAppearanceLoaded:Connect(function(character)
+		local tracker = trackers[id]
+		if tracker and tracker.character == character then
+			Extras.setBase(tracker)
+		end
+		rememberLook(player)
+	end)
+	if player.Character then
+		task.spawn(rememberLook, player)
+	end
+end
+
+local function registerNpc(model: Model)
+	if npcs[model] or not Lex.get("quaesitor.npcs") or not model:IsDescendantOf(workspace) then
+		return
+	end
+	if Players:GetPlayerFromCharacter(model) or npcCount >= Lex.get("quaesitor.max_npcs") then
+		return
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	nextNpc += 1
+	npcCount += 1
+	local id = -(NPC_BASE + nextNpc)
+	npcs[model] = id
+	names[id] = model.Name
+	looks[id] = { rig = "NPC" }
+	geometry[id] = {}
+	trackers[id] = Extras.track(model, true, geometry[id])
+	onDied(humanoid, id, model.Name)
+	model.AncestryChanged:Connect(function()
+		if not model:IsDescendantOf(workspace) then
+			unregisterNpc(model)
+		end
+	end)
+end
+
+unregisterNpc = function(model: Model)
+	local id = npcs[model]
+	if not id then
+		return
+	end
+	npcs[model] = nil
+	npcCount -= 1
+	if trackers[id] then
+		Extras.stop(trackers[id])
+		trackers[id] = nil
+	end
+	forgetLater(id, function()
+		return true
+	end)
+end
+
+-- Every Humanoid in Workspace that is not a player's.
+local function watchNpcs()
+	local function consider(instance: Instance)
+		if instance:IsA("Humanoid") and instance.Parent and instance.Parent:IsA("Model") then
+			-- Waits for the character of a joining player to be known as such.
+			task.delay(1, registerNpc, instance.Parent :: Model)
+		end
+	end
+	for _, descendant in workspace:GetDescendants() do
+		consider(descendant)
+	end
+	workspace.DescendantAdded:Connect(consider)
+	Lex.onChange("quaesitor.npcs", function(enabled)
+		if enabled then
+			for _, descendant in workspace:GetDescendants() do
+				consider(descendant)
+			end
+		else
+			for model in table.clone(npcs) do
+				unregisterNpc(model)
+			end
+		end
+	end)
 end
 
 -- Case files ---------------------------------------------------------------------------
@@ -258,6 +388,7 @@ local function othersOf(involved: { Person }, inRange: { Frame }): { Person }
 			userId = userId,
 			name = names[userId] or tostring(userId),
 			role = if mode == "all" then "other" else "nearby",
+			npc = if userId <= -NPC_BASE then true else nil,
 		})
 	end
 	table.sort(list, function(a, b)
@@ -266,22 +397,25 @@ local function othersOf(involved: { Person }, inRange: { Frame }): { Person }
 	return list
 end
 
--- Turns the samples of one player into a track: relative times, tools and outfits as indices.
+-- Turns the samples of one player or NPC into a track: relative times, the tool in hand
+-- and the extras worn as indices, with the copies of those extras.
 local function trackOf(person: Person, inRange: { Frame }, start: number): Track
+	local id = person.userId
 	local track: Track = {
-		userId = person.userId,
+		userId = id,
 		name = person.name,
 		role = person.role,
+		npc = person.npc,
 		samples = {},
-		accessories = {},
 		tools = {},
+		extras = {},
 		outfits = {},
 	}
 	local toolIndex: { [string]: number } = {}
-	local accessoryIndex: { [string]: number } = {}
+	local extraIndex: { [string]: number } = {}
 	local outfitIndex: { [string]: number } = {}
 	for _, frame in inRange do
-		local sample = frame.players[person.userId]
+		local sample = frame.players[id]
 		if not sample then
 			continue
 		end
@@ -299,11 +433,11 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 			local worn = {}
 			if sample[9] ~= "" then
 				for _, name in string.split(sample[9], "\n") do
-					local i = accessoryIndex[name]
+					local i = extraIndex[name]
 					if not i then
-						table.insert(track.accessories, name)
-						i = #track.accessories
-						accessoryIndex[name] = i
+						table.insert(track.extras, { name = name, parts = {} })
+						i = #track.extras
+						extraIndex[name] = i
 					end
 					table.insert(worn, i)
 				end
@@ -324,12 +458,29 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 			outfit,
 		})
 	end
-	local player = Players:GetPlayerByUserId(person.userId)
+
+	-- Copies of the extras: those missing are taken now, if the character is still here.
+	local tracker = trackers[id]
+	if tracker then
+		for _, extra in track.extras do
+			local copies = geometry[id]
+			if not (copies and copies[extra.name]) then
+				Extras.refresh(tracker)
+				break
+			end
+		end
+	end
+	local copies = geometry[id]
+	for _, extra in track.extras do
+		extra.parts = if copies then copies[extra.name] or {} else {}
+	end
+
+	local player = Players:GetPlayerByUserId(id)
 	if player then
 		rememberLook(player)
 	end
 	-- Kept after a player leaves: their avatar stays right in the replay.
-	track.look = looks[person.userId]
+	track.look = looks[id]
 	return track
 end
 
@@ -412,14 +563,35 @@ local function fit(case: any)
 		end
 		return changed
 	end
-	for _ = 1, 12 do
-		if #HttpService:JSONEncode(case) <= MAX_SIZE then
+	-- Copies of extras weigh the most: the players recorded with the involved ones lose
+	-- theirs first, the involved ones last.
+	local function dropExtras(onlyOthers: boolean): boolean
+		local changed = false
+		for _, track in case.tracks do
+			if onlyOthers and (track.role ~= "nearby" and track.role ~= "other") then
+				continue
+			end
+			for _, extra in track.extras or {} do
+				if #extra.parts > 0 then
+					extra.parts = {}
+					changed = true
+				end
+			end
+		end
+		return changed
+	end
+	local steps = 0
+	while #HttpService:JSONEncode(case) > MAX_SIZE and steps < 16 do
+		steps += 1
+		local changed = (steps <= 3 and thin(true))
+			or dropExtras(true)
+			or (steps <= 8 and thin(false))
+			or dropExtras(false)
+			or thin(false)
+		if not changed then
 			return
 		end
-		if not thin(true) and not thin(false) then
-			return
-		end
-		logger.info(`case "{case.label}" too large, fewer samples kept`)
+		logger.info(`case "{case.label}" too large, less detail kept`)
 	end
 end
 
@@ -748,6 +920,18 @@ function Quaesitor.init(deps)
 		type = "string",
 		description = 'Other players recorded in a case file: "nearby" (within quaesitor.nearby_radius of a player involved), "all" or "none".',
 	})
+	Lex.define("quaesitor.npcs", {
+		default = true,
+		type = "boolean",
+		description = "Records NPCs (models with a Humanoid that are not players) like other players: nearby or all, per quaesitor.others.",
+	})
+	Lex.define("quaesitor.max_npcs", {
+		default = 50,
+		type = "number",
+		description = "NPCs recorded at most on a server, the first ones found.",
+		min = 0,
+		max = 500,
+	})
 	Lex.define("quaesitor.nearby_radius", {
 		default = 100,
 		type = "number",
@@ -814,32 +998,28 @@ function Quaesitor.start()
 		addEvent("staff", { entry.actorId, entry.targetId }, text)
 	end)
 
-	local function watchPlayer(player: Player)
-		watchDeaths(player)
-		player.CharacterAppearanceLoaded:Connect(function()
-			rememberLook(player)
-		end)
-		if player.Character then
-			task.spawn(rememberLook, player)
-		end
-	end
 	for _, player in Players:GetPlayers() do
 		watchPlayer(player)
 	end
 	Players.PlayerAdded:Connect(watchPlayer)
 	Players.PlayerRemoving:Connect(function(player)
-		-- The character still exists here: last chance to read the avatar.
+		-- The character still exists here: last chance to read the avatar and the extras.
 		rememberLook(player)
 		local userId = player.UserId
-		task.delay(Lex.get("quaesitor.window") + Lex.get("quaesitor.after") + 60, function()
-			if not Players:GetPlayerByUserId(userId) then
-				looks[userId] = nil
-			end
+		local tracker = trackers[userId]
+		if tracker then
+			Extras.refresh(tracker)
+			Extras.stop(tracker)
+			trackers[userId] = nil
+		end
+		forgetLater(userId, function()
+			return Players:GetPlayerByUserId(userId) == nil
 		end)
 		addEvent("left", { player.UserId }, `{player.Name} left the server`)
 		lastLictorCase[player.UserId] = nil
 		Quaesitor.endReplay(player)
 	end)
+	watchNpcs()
 
 	task.spawn(function()
 		while true do

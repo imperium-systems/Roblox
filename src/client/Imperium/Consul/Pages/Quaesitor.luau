@@ -282,7 +282,9 @@ return function(ctx: any, frame: Frame)
 					people
 			end
 			local samples = track.samples
-			local line = `{ROLES[track.role] or track.role}: {track.name} ({track.userId})`
+			local line = if track.npc
+				then `NPC: {track.name}`
+				else `{ROLES[track.role] or track.role}: {track.name} ({track.userId})`
 			if #samples > 0 then
 				line ..= `  ·  seen from {minutes(samples[1][1])} to {minutes(samples[#samples][1])}`
 			else
@@ -293,7 +295,7 @@ return function(ctx: any, frame: Frame)
 				LayoutOrder = 3 * i,
 				Parent = people,
 			})
-			if ctx.can("censor.view") then
+			if ctx.can("censor.view") and not track.npc then
 				local recordRow = buttonRow(people, 3 * i + 1)
 				smallButton(recordRow, `Record of {track.name}`, "ghost", function()
 					ctx.open("Players", track.userId)

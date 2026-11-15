@@ -4,7 +4,8 @@
 -- or copied by this client and never replicates. A bar at the top of the screen plays,
 -- pauses and scrubs the case, and the camera can follow any of the ghosts.
 -- Ghosts start as simple markers; the server then builds the avatars (body, clothes,
--- accessories, tools) and hands them to this client alone, and they replace the markers.
+-- accessories, and what the game added: vest, weapon...) and hands them to this client
+-- alone, and they replace the markers.
 -- While the replay runs, the server streams the map around what the camera watches.
 
 local ContextActionService = game:GetService("ContextActionService")
@@ -91,12 +92,10 @@ type Ghost = {
 	markers: { BasePart }?,
 	-- Avatar
 	root: BasePart?,
-	accessories: { [number]: { Instance } }, -- index in track.accessories -> parts and decals
-	tools: { [number]: Model }, -- index in track.tools -> held model
+	extras: { [number]: { Instance } }, -- index in track.extras -> parts and decals
 	animations: { [string]: AnimationTrack },
 	playing: string?,
 	outfit: number?,
-	tool: number?,
 	-- Shared
 	billboard: BillboardGui,
 	status: TextLabel,
@@ -169,7 +168,7 @@ local function buildGhost(folder: Instance, track: any): Ghost
 		Components.stack("V", 0, Enum.HorizontalAlignment.Center),
 	}) :: BillboardGui
 	Components.text({
-		Text = `{track.name}{if role then `  ·  {role.label}` else ""}`,
+		Text = `{track.name}{if track.npc then "  ·  NPC" elseif role then `  ·  {role.label}` else ""}`,
 		FontFace = P.bold,
 		TextSize = if involved then 14 else 12,
 		TextColor3 = if involved then color else C.text,
@@ -199,8 +198,7 @@ local function buildGhost(folder: Instance, track: any): Ghost
 		model = model,
 		subject = body,
 		markers = { body, head, front },
-		accessories = {},
-		tools = {},
+		extras = {},
 		animations = {},
 		billboard = billboard,
 		status = status,
@@ -250,50 +248,24 @@ local function useAvatar(ghost: Ghost, source: Model, folder: Instance)
 	root.Transparency = 1
 	avatar.PrimaryPart = root
 
-	-- Accessories, so they can be shown or hidden as they were worn.
-	local accessories = {}
-	for i, name in ghost.track.accessories or {} do
-		local parts = {}
-		for _, child in avatar:GetChildren() do
-			if child:IsA("Accessory") and child.Name == name then
-				for _, descendant in child:GetDescendants() do
+	-- Extras (vest, weapon...), rebuilt and welded by the server: shown or hidden as they
+	-- were worn. Hidden ones start hidden until the first pose.
+	local extras = {}
+	local extraFolder = avatar:FindFirstChild("QuaesitorExtras")
+	if extraFolder then
+		for _, group in extraFolder:GetChildren() do
+			local index = tonumber(group.Name)
+			if index then
+				local parts = {}
+				for _, descendant in group:GetDescendants() do
 					if descendant:IsA("BasePart") or descendant:IsA("Decal") then
+						(descendant :: any).LocalTransparencyModifier = 1
 						table.insert(parts, descendant)
 					end
 				end
+				extras[index] = parts
 			end
 		end
-		accessories[i] = parts
-	end
-
-	-- Tools, welded in the right hand and shown while they were held.
-	local tools = {}
-	local hand = avatar:FindFirstChild("RightHand") or avatar:FindFirstChild("Right Arm")
-	local toolFolder = avatar:FindFirstChild("QuaesitorTools")
-	if toolFolder and hand and hand:IsA("BasePart") then
-		local gripAttachment = hand:FindFirstChild("RightGripAttachment")
-		local c0 = if gripAttachment and gripAttachment:IsA("Attachment")
-			then gripAttachment.CFrame
-			else CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
-		for i, name in ghost.track.tools or {} do
-			local tool = toolFolder:FindFirstChild(name)
-			local handle = tool and tool:FindFirstChild("Handle")
-			if tool and tool:IsA("Model") and handle and handle:IsA("BasePart") then
-				local grip = tool:GetAttribute("Grip")
-				create("Weld", {
-					Part0 = hand,
-					Part1 = handle,
-					C0 = c0,
-					C1 = if typeof(grip) == "CFrame" then grip else CFrame.identity,
-					Parent = handle,
-				})
-				tool.Parent = nil
-				tools[i] = tool
-			end
-		end
-	end
-	if toolFolder then
-		toolFolder:Destroy()
 	end
 
 	-- Name, role and state above the head; seen through walls for the players involved.
@@ -313,7 +285,8 @@ local function useAvatar(ghost: Ghost, source: Model, folder: Instance)
 	ghost.billboard.Parent = avatar
 
 	local animator = humanoid:FindFirstChildOfClass("Animator") or create("Animator", { Parent = humanoid })
-	local ids = ANIMATIONS[humanoid.RigType.Name] or ANIMATIONS.R15
+	-- An NPC is rebuilt in one piece, in the pose it had: nothing to animate.
+	local ids = if ghost.track.npc then {} else ANIMATIONS[humanoid.RigType.Name] or ANIMATIONS.R15
 	for name, id in ids do
 		local ok, track = pcall(function()
 			return (animator :: Animator):LoadAnimation(create("Animation", { AnimationId = id }))
@@ -329,10 +302,8 @@ local function useAvatar(ghost: Ghost, source: Model, folder: Instance)
 	ghost.subject = humanoid
 	ghost.root = root
 	ghost.markers = nil
-	ghost.accessories = accessories
-	ghost.tools = tools
+	ghost.extras = extras
 	ghost.outfit = nil
-	ghost.tool = nil
 	ghost.playing = nil
 	avatar.Parent = if ghost.visible then folder else nil
 	old:Destroy()
@@ -347,25 +318,11 @@ local function setOutfit(ghost: Ghost, outfit: number?)
 	if not worn then
 		return
 	end
-	for i, parts in ghost.accessories do
+	for i, parts in ghost.extras do
 		local hidden = if table.find(worn, i) then 0 else 1
 		for _, part in parts do
 			(part :: any).LocalTransparencyModifier = hidden
 		end
-	end
-end
-
-local function setTool(ghost: Ghost, tool: number?)
-	local index = if tool and tool > 0 then tool else nil
-	if index == ghost.tool then
-		return
-	end
-	if ghost.tool and ghost.tools[ghost.tool] then
-		ghost.tools[ghost.tool].Parent = nil
-	end
-	ghost.tool = index
-	if index and ghost.tools[index] then
-		ghost.tools[index].Parent = ghost.model
 	end
 end
 
@@ -895,7 +852,6 @@ function Replay.start(screen: ScreenGui, case: any, onStop: () -> (), request: (
 			elseif ghost.root then
 				ghost.root.CFrame = if dead then cf * LYING else cf
 				setOutfit(ghost, sample[OUTFIT])
-				setTool(ghost, sample[TOOL])
 				local rate = if playing then speed else 0
 				if dead or isFlag(sample[FLAGS], SEATED) then
 					playAnimation(ghost, nil, 0)
@@ -1065,9 +1021,6 @@ function Replay.start(screen: ScreenGui, case: any, onStop: () -> (), request: (
 			watch(nil)
 		end
 		for _, ghost in ghosts do
-			for _, tool in ghost.tools do
-				tool:Destroy()
-			end
 			ghost.model:Destroy()
 		end
 		pathFolder:Destroy()
