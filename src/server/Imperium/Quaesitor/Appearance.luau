@@ -339,70 +339,144 @@ local function bestMatch(candidates: { Instance }?, data: { any }): Instance?
 	return best
 end
 
--- Places a copy of a real item where the copied parts were: one of its parts with a
--- copied name anchors it, the item keeps its own layout around it. Returns false when no
--- part matches.
-local function placeItem(source: Instance, data: { any }, root: BasePart, group: Model): boolean
+
+-- A copy of an instance without the joints that held it together where it came from:
+-- the replay welds every part itself. Nil when it cannot be copied.
+local function copyParts(source: Instance): (Instance?, { BasePart })
 	local archivable = source.Archivable
 	source.Archivable = true
 	local ok, clone = pcall(source.Clone, source)
 	source.Archivable = archivable
-	if not ok or not clone then
-		return false
-	end
 	local parts: { BasePart } = {}
-	local byName: { [string]: BasePart } = {}
+	if not ok or not clone then
+		return nil, parts
+	end
 	for _, descendant in clone:GetDescendants() do
 		if descendant:IsA("JointInstance") or descendant:IsA("WeldConstraint") or descendant:IsA("Constraint") then
 			descendant:Destroy()
 		elseif descendant:IsA("BasePart") then
 			table.insert(parts, descendant)
-			byName[descendant.Name] = byName[descendant.Name] or descendant
 		end
 	end
-	local anchor: BasePart? = nil
-	local anchorWorld: CFrame? = nil
-	for _, entry in data do
-		local part = byName[entry.n]
-		if part and type(entry.cf) == "table" and #entry.cf == 12 then
-			anchor = part
-			anchorWorld = root.CFrame * CFrame.new(table.unpack(entry.cf))
-			break
-		end
-	end
-	if not anchor or not anchorWorld then
-		clone:Destroy()
-		return false
-	end
+	return clone, parts
+end
+
+-- Moves the parts of a copied item to their place: anchor sits at anchorWorld and the
+-- others keep their layout around it, all welded to ref.
+local function weldAround(parts: { BasePart }, anchor: BasePart, anchorWorld: CFrame, ref: BasePart, group: Instance)
 	local anchorFrame = anchor.CFrame
 	for _, part in parts do
 		local world = anchorWorld * anchorFrame:ToObjectSpace(part.CFrame)
 		part.CFrame = world
 		local weld = Instance.new("Weld")
-		weld.Part0 = root
+		weld.Part0 = ref
 		weld.Part1 = part
-		weld.C0 = root.CFrame:ToObjectSpace(world)
+		weld.C0 = ref.CFrame:ToObjectSpace(world)
 		weld.Parent = part
 		part.Parent = group
 	end
+end
+
+local function hasVisible(parts: { BasePart }): boolean
+	for _, part in parts do
+		if part.Transparency < 1 then
+			return true
+		end
+	end
+	return false
+end
+
+-- Places a copy of a real item where the copied parts were. The anchor is a part whose
+-- name appears once in the copy and once in the item, so a "Part" among many never
+-- anchors it wrong. Returns whether something visible was placed.
+local function placeItem(source: Instance, data: { any }, model: Model, root: BasePart, group: Model): boolean
+	local clone, parts = copyParts(source)
+	if not clone then
+		return false
+	end
+	local inItem: { [string]: { BasePart } } = {}
+	for _, part in parts do
+		inItem[part.Name] = inItem[part.Name] or {}
+		table.insert(inItem[part.Name], part)
+	end
+	local inData: { [string]: number } = {}
+	for _, entry in data do
+		if type(entry.n) == "string" then
+			inData[entry.n] = (inData[entry.n] or 0) + 1
+		end
+	end
+	local chosen: any = nil
+	for _, entry in data do
+		local matches = inItem[entry.n]
+		if matches and type(entry.cf) == "table" and #entry.cf == 12 then
+			if #matches == 1 and inData[entry.n] == 1 then
+				chosen = entry
+				break
+			end
+			chosen = chosen or entry
+		end
+	end
+	if not chosen or not hasVisible(parts) then
+		clone:Destroy()
+		return false
+	end
+	local ref = model:FindFirstChild(chosen.r)
+	if not (ref and ref:IsA("BasePart")) then
+		ref = root
+	end
+	local refPart = ref :: BasePart
+	weldAround(parts, inItem[chosen.n][1], refPart.CFrame * CFrame.new(table.unpack(chosen.cf)), refPart, group)
 	clone:Destroy()
 	return true
 end
 
--- Rebuilds each extra and welds it to the root part, so it stays where it was against
--- the body: from the copy of the real item kept on this server, else from a model of the
--- same name in the game (not for NPCs, whose parts have common names), else part by part
--- from the saved data.
+-- Part by part from the saved data, welded to the same limb.
+local function placeData(data: { any }, model: Model, root: BasePart, group: Model, meshes: { [string]: MeshPart }): boolean
+	local placed = false
+	for _, entry in data do
+		if type(entry.t) == "number" and entry.t >= 1 then
+			continue
+		end
+		if type(entry.cf) ~= "table" or #entry.cf ~= 12 then
+			continue
+		end
+		local ok, part = pcall(buildPart, entry, meshes)
+		if not ok then
+			continue
+		end
+		local ref = model:FindFirstChild(entry.r)
+		if not (ref and ref:IsA("BasePart")) then
+			ref = root
+		end
+		local refPart = ref :: BasePart
+		local offset = CFrame.new(table.unpack(entry.cf))
+		part.CFrame = refPart.CFrame * offset
+		local weld = Instance.new("Weld")
+		weld.Part0 = refPart
+		weld.Part1 = part
+		weld.C0 = offset
+		weld.Parent = part
+		part.Parent = group
+		placed = true
+	end
+	return placed
+end
+
+-- Rebuilds each extra on the limb it was welded to: from the copy of the real item kept
+-- on this server, else from a model of the same name in the game (not for NPCs, whose
+-- parts have common names), else part by part from the saved data.
+-- Returns the names of the extras that show something.
 local function buildExtras(
 	model: Model,
 	track: any,
 	meshes: { [string]: MeshPart },
 	kept: Extras.Clones?,
 	stored: () -> { [string]: { Instance } }
-)
+): { [string]: boolean }
+	local shown: { [string]: boolean } = {}
 	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
 	if not root or not root:IsA("BasePart") then
-		return
+		return shown
 	end
 	local isNpc = track.look and track.look.rig == "NPC"
 	local holder = Instance.new("Folder")
@@ -417,37 +491,87 @@ local function buildExtras(
 			continue
 		end
 		local source = kept and kept[extra.name]
-		if source and placeItem(source, data, root, group) then
-			continue
-		end
 		local template = if isNpc then nil else bestMatch(stored()[extra.name], data)
-		if template and placeItem(template, data, root, group) then
+		if
+			(source and placeItem(source, data, model, root, group))
+			or (template and placeItem(template, data, model, root, group))
+			or placeData(data, model, root, group, meshes)
+		then
+			shown[extra.name] = true
+		end
+	end
+	return shown
+end
+
+-- A held tool with nothing visible on the character (some grenades: the server only has
+-- an invisible handle, the model is drawn by the client): its model is taken from the
+-- player if still here, else from the game, and put in the right hand by its grip.
+local function findTool(player: Player?, name: string, stored: () -> { [string]: { Instance } }): Instance?
+	if player then
+		for _, container in { player.Character, player:FindFirstChildOfClass("Backpack") } do
+			local found = container and container:FindFirstChild(name)
+			if found and found:IsA("Tool") then
+				return found
+			end
+		end
+	end
+	local fallback: Instance? = nil
+	for _, candidate in stored()[name] or {} do
+		if candidate:IsA("Tool") then
+			return candidate
+		end
+		fallback = fallback or candidate
+	end
+	return fallback
+end
+
+local function buildTools(model: Model, track: any, shown: { [string]: boolean }, stored: () -> { [string]: { Instance } })
+	if track.look and track.look.rig == "NPC" then
+		return
+	end
+	local hand = model:FindFirstChild("RightHand") or model:FindFirstChild("Right Arm")
+	if not hand or not hand:IsA("BasePart") then
+		return
+	end
+	local grip = hand:FindFirstChild("RightGripAttachment")
+	local c0 = if grip and grip:IsA("Attachment")
+		then grip.CFrame
+		else CFrame.new(0, -1, 0) * CFrame.Angles(-math.pi / 2, 0, 0)
+	local player = Players:GetPlayerByUserId(track.userId)
+	local holder = Instance.new("Folder")
+	holder.Name = "QuaesitorTools"
+	holder.Parent = model
+	for i, name in track.tools or {} do
+		if shown[name] then
 			continue
 		end
-		for _, entry in data do
-			if type(entry.t) == "number" and entry.t >= 1 then
-				continue
-			end
-			if type(entry.cf) ~= "table" or #entry.cf ~= 12 then
-				continue
-			end
-			local ok, part = pcall(buildPart, entry, meshes)
-			if not ok then
-				continue
-			end
-			local offset = CFrame.new(table.unpack(entry.cf))
-			part.CFrame = root.CFrame * offset
-			local weld = Instance.new("Weld")
-			weld.Part0 = root
-			weld.Part1 = part
-			weld.C0 = offset
-			weld.Parent = part
-			part.Parent = group
+		local source = findTool(player, name, stored)
+		if not source then
+			continue
 		end
+		local clone, parts = copyParts(source)
+		if not clone then
+			continue
+		end
+		local handle = clone:FindFirstChild("Handle", true)
+		if not (handle and handle:IsA("BasePart")) then
+			handle = parts[1]
+		end
+		if not handle or not hasVisible(parts) then
+			clone:Destroy()
+			continue
+		end
+		local toolGrip = if clone:IsA("Tool") then clone.Grip else CFrame.identity
+		local group = Instance.new("Model")
+		group.Name = tostring(i)
+		group.Parent = holder
+		weldAround(parts, handle :: BasePart, hand.CFrame * c0 * toolGrip:Inverse(), hand, group)
+		clone:Destroy()
 	end
 end
 
--- One avatar model per track, named by UserId (or NPC id), with its extras.
+-- One avatar model per track, named by UserId (or NPC id), with its extras and the tools
+-- that need a model of their own.
 -- kept: copies of real items still on this server, by UserId or NPC id.
 -- Tracks whose avatar cannot be built are skipped.
 function Appearance.build(case: any, kept: { [number]: Extras.Clones }?): Folder
@@ -472,7 +596,8 @@ function Appearance.build(case: any, kept: { [number]: Extras.Clones }?): Folder
 		model.Name = tostring(track.userId)
 		model.Parent = folder
 		sanitize(model)
-		buildExtras(model, track, meshes, kept and kept[track.userId], stored)
+		local shown = buildExtras(model, track, meshes, kept and kept[track.userId], stored)
+		buildTools(model, track, shown, stored)
 		sanitize(model)
 	end
 	for _, mesh in meshes do

@@ -7,9 +7,10 @@
 -- the character that holds it ("HK416", "PlateCarrier", "M67"...).
 -- Each group is kept two ways:
 --   geometry  plain data saved with the case: name, size, colour, material, mesh, decals
---             and position of every part against the root part. Positions are taken
---             against the root, not the hand or torso, because weapon kits pose the arms
---             themselves: the item stays where it was, whatever the replayed arms do.
+--             and position of every part against the limb it is welded to (a weapon
+--             against the hand, a vest against the torso; the root part for an NPC).
+--   poses     while a tool is held, the pose of the torso and arms (weapon kits move
+--             them to hold it), so the replay holds the weapon the same way.
 --   clones    a copy of the real item, kept on this server for a while, so a replay here
 --             shows it exactly (meshes, textures, unions).
 -- Appearance rebuilds a group from its clone, else from a model of the same name and
@@ -62,6 +63,139 @@ local function rootOf(character: Model): BasePart?
 	return if root and root:IsA("BasePart") then root else nil
 end
 
+-- Body parts of R15 and R6 avatars: an extra welded to one of them is placed against it
+-- (a weapon follows the hand, a vest the torso).
+local LIMBS: { [string]: boolean } = {}
+for _, name in
+	{
+		"Head",
+		"UpperTorso",
+		"LowerTorso",
+		"LeftUpperArm",
+		"LeftLowerArm",
+		"LeftHand",
+		"RightUpperArm",
+		"RightLowerArm",
+		"RightHand",
+		"LeftUpperLeg",
+		"LeftLowerLeg",
+		"LeftFoot",
+		"RightUpperLeg",
+		"RightLowerLeg",
+		"RightFoot",
+		"Torso",
+		"Left Arm",
+		"Right Arm",
+		"Left Leg",
+		"Right Leg",
+	}
+do
+	LIMBS[name] = true
+end
+
+-- Parts whose pose is recorded while a tool is held: weapon kits move the arms to hold it.
+local POSED = {
+	"UpperTorso",
+	"RightUpperArm",
+	"RightLowerArm",
+	"RightHand",
+	"LeftUpperArm",
+	"LeftLowerArm",
+	"LeftHand",
+	"Torso",
+	"Right Arm",
+	"Left Arm",
+}
+Extras.POSED = POSED
+
+-- The limb an item is attached to: through a weld when there is one, else the nearest
+-- limb. The root part for an NPC, or when nothing fits.
+local function referenceOf(tracker: Tracker, group: { BasePart }): BasePart?
+	local character = tracker.character
+	local root = rootOf(character)
+	if tracker.npc then
+		return root
+	end
+	local inGroup: { [BasePart]: boolean } = {}
+	for _, part in group do
+		inGroup[part] = true
+	end
+	local function limb(part: Instance?): BasePart?
+		if part and part:IsA("BasePart") and part.Parent == character and LIMBS[part.Name] then
+			return part
+		end
+		return nil
+	end
+	for _, joint in character:GetDescendants() do
+		local a: BasePart?, b: BasePart? = nil, nil
+		if joint:IsA("JointInstance") or joint:IsA("WeldConstraint") then
+			a, b = (joint :: any).Part0, (joint :: any).Part1
+		end
+		if a and b then
+			if inGroup[a] and limb(b) then
+				return limb(b)
+			elseif inGroup[b] and limb(a) then
+				return limb(a)
+			end
+		end
+	end
+	local center = group[1].Position
+	local best: BasePart? = nil
+	local bestDistance = math.huge
+	for _, child in character:GetChildren() do
+		local part = limb(child)
+		if part then
+			local distance = (part.Position - center).Magnitude
+			if distance < bestDistance then
+				best, bestDistance = part, distance
+			end
+		end
+	end
+	return best or root
+end
+
+-- Torso and arms against the root part, as 12 numbers each: the pose of a character
+-- holding something. Nil without a root part.
+function Extras.poseOf(character: Model): { [string]: { number } }?
+	local root = rootOf(character)
+	if not root then
+		return nil
+	end
+	local pose = {}
+	for _, name in POSED do
+		local part = character:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			local components = { root.CFrame:ToObjectSpace(part.CFrame):GetComponents() }
+			for i, value in components do
+				components[i] = math.round(value * 1000) / 1000
+			end
+			pose[name] = components
+		end
+	end
+	return pose
+end
+
+-- Whether two poses differ enough to be told apart in a replay.
+function Extras.samePose(a: { [string]: { number } }, b: { [string]: { number } }): boolean
+	for name, values in a do
+		local other = b[name]
+		if not other then
+			return false
+		end
+		for i, value in values do
+			if math.abs(value - other[i]) > 0.03 then
+				return false
+			end
+		end
+	end
+	for name in b do
+		if not a[name] then
+			return false
+		end
+	end
+	return true
+end
+
 -- Copying ------------------------------------------------------------------------------
 
 local function decalsOf(part: BasePart): { any }?
@@ -86,15 +220,15 @@ end
 
 -- Invisible parts are kept too: their names and places anchor the real item when it is
 -- found again (a grenade's handle is often invisible).
-local function partData(part: BasePart, root: BasePart): PartData
-	local relative = root.CFrame:ToObjectSpace(part.CFrame)
+local function partData(part: BasePart, ref: BasePart): PartData
+	local relative = ref.CFrame:ToObjectSpace(part.CFrame)
 	local components = { relative:GetComponents() }
 	for i, value in components do
 		components[i] = round(value, 0.001)
 	end
 	local data: PartData = {
 		n = part.Name,
-		r = root.Name,
+		r = ref.Name,
 		s = vector(part.Size),
 		cf = components,
 		c = part.Color:ToHex(),
@@ -165,9 +299,10 @@ local function capture(tracker: Tracker, name: string)
 	if #group == 0 then
 		return
 	end
+	local ref = referenceOf(tracker, group) or root
 	local list = {}
 	for _, part in group do
-		table.insert(list, partData(part, root))
+		table.insert(list, partData(part, ref))
 	end
 	tracker.geometry[name] = list
 	tracker.captured[name] = os.clock()

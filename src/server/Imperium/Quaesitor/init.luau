@@ -44,11 +44,13 @@ local AIRBORNE = 4
 -- Who else goes into a case, besides the players involved.
 local OTHERS = { none = true, nearby = true, all = true }
 
--- One sample: { t, x, y, z, yaw (degrees), health, flags, tool, outfit }.
+-- One sample: { t, x, y, z, yaw (degrees), health, flags, tool, outfit, pose }.
 -- In memory t is os.clock(), tool the name of the tool in hand and outfit the names of the
 -- extras worn. In a case t is seconds since the start of the case, tool an index in
 -- track.tools (0 for none) and outfit an index in track.outfits, a list of indices in
--- track.extras.
+-- track.extras. pose (only while a tool is held) is the pose of the torso and arms: in
+-- memory a table shared by the samples where it did not change, in a case an index in
+-- track.poses (0 for none).
 type Sample = { any }
 
 type Frame = { t: number, players: { [number]: Sample } }
@@ -87,6 +89,7 @@ export type Track = Person & {
 	tools: { string },
 	extras: { { name: string, parts: { Extras.PartData } } },
 	outfits: { { number } },
+	poses: { { [string]: { number } } },
 }
 
 export type Case = Summary & { tracks: { Track }, events: { Event } }
@@ -111,6 +114,7 @@ local trackers: { [number]: Extras.Tracker } = {}
 local geometry: { [number]: Extras.Geometry } = {}
 local clones: { [number]: Extras.Clones } = {}
 local lastLictorCase: { [number]: number } = {}
+local lastPose: { [number]: { [string]: { number } } } = {}
 
 -- NPCs: models with a Humanoid that are not players, given ids below -NPC_BASE so they
 -- never meet a UserId (Studio test players are -1, -2...).
@@ -134,6 +138,10 @@ end
 
 -- Recording ----------------------------------------------------------------------------
 
+local function isNpc(id: number): boolean
+	return id <= -NPC_BASE
+end
+
 local function sampleOf(character: Model, id: number, now: number): Sample?
 	local root = character.PrimaryPart or character:FindFirstChild("HumanoidRootPart")
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
@@ -154,6 +162,21 @@ local function sampleOf(character: Model, id: number, now: number): Sample?
 	end
 	local tracker = trackers[id]
 	local tool = character:FindFirstChildOfClass("Tool")
+	-- The pose of the arms while something is held, shared with the previous sample when
+	-- it barely moved.
+	local pose: any = false
+	if tool and not isNpc(id) then
+		local fresh = Extras.poseOf(character)
+		local last = lastPose[id]
+		if fresh then
+			if last and Extras.samePose(last, fresh) then
+				pose = last
+			else
+				lastPose[id] = fresh
+				pose = fresh
+			end
+		end
+	end
 	return {
 		now,
 		round1(p.X),
@@ -164,6 +187,7 @@ local function sampleOf(character: Model, id: number, now: number): Sample?
 		flags,
 		if tool then tool.Name else "",
 		if tracker then Extras.keyOf(tracker) else "",
+		pose,
 	}
 end
 
@@ -417,10 +441,12 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 		tools = {},
 		extras = {},
 		outfits = {},
+		poses = {},
 	}
 	local toolIndex: { [string]: number } = {}
 	local extraIndex: { [string]: number } = {}
 	local outfitIndex: { [string]: number } = {}
+	local poseIndex: { [any]: number } = {}
 	for _, frame in inRange do
 		local sample = frame.players[id]
 		if not sample then
@@ -453,6 +479,15 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 			outfit = #track.outfits
 			outfitIndex[sample[9]] = outfit
 		end
+		local pose = 0
+		if sample[10] then
+			pose = poseIndex[sample[10]]
+			if not pose then
+				table.insert(track.poses, sample[10])
+				pose = #track.poses
+				poseIndex[sample[10]] = pose
+			end
+		end
 		table.insert(track.samples, {
 			round1(sample[1] - start),
 			sample[2],
@@ -463,6 +498,7 @@ local function trackOf(person: Person, inRange: { Frame }, start: number): Track
 			sample[7],
 			tool,
 			outfit,
+			pose,
 		})
 	end
 
@@ -1018,6 +1054,7 @@ function Quaesitor.start()
 		end)
 		addEvent("left", { player.UserId }, `{player.Name} left the server`)
 		lastLictorCase[player.UserId] = nil
+		lastPose[player.UserId] = nil
 		Quaesitor.endReplay(player)
 	end)
 	watchNpcs()

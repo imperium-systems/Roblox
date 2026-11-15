@@ -49,7 +49,7 @@ local FREE_KEYS = {
 }
 
 -- Sample fields (see Quaesitor on the server).
-local T, X, Y, Z, YAW, HEALTH, FLAGS, TOOL, OUTFIT = 1, 2, 3, 4, 5, 6, 7, 8, 9
+local T, X, Y, Z, YAW, HEALTH, FLAGS, TOOL, OUTFIT, POSE = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 local DEAD, SEATED, AIRBORNE = 1, 2, 4
 
 -- Offsets of the markers from the root part of a character.
@@ -65,6 +65,14 @@ local ANIMATIONS = {
 	R6 = { walk = "rbxassetid://180426354", idle = "rbxassetid://180435571" },
 }
 local WALK_SPEED = 16 -- studs per second of the walk animation at normal speed
+
+-- Parts whose pose the server records while a tool is held (see Quaesitor Extras).
+local POSED: { [string]: boolean } = {}
+for _, name in
+	{ "UpperTorso", "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperArm", "LeftLowerArm", "LeftHand", "Torso", "Right Arm", "Left Arm" }
+do
+	POSED[name] = true
+end
 
 local ROLES: { [string]: { label: string, color: Color3 } } = {
 	reporter = { label = "Reporter", color = C.info },
@@ -93,6 +101,10 @@ type Ghost = {
 	-- Avatar
 	root: BasePart?,
 	extras: { [number]: { Instance } }, -- index in track.extras -> parts and decals
+	tools: { [number]: { Instance } }, -- index in track.tools -> parts, for tools built apart
+	motors: { Motor6D }, -- torso and arm joints, posed while a tool is held
+	tool: number?,
+	pose: number?,
 	animations: { [string]: AnimationTrack },
 	playing: string?,
 	outfit: number?,
@@ -199,6 +211,8 @@ local function buildGhost(folder: Instance, track: any): Ghost
 		subject = body,
 		markers = { body, head, front },
 		extras = {},
+		tools = {},
+		motors = {},
 		animations = {},
 		billboard = billboard,
 		status = status,
@@ -250,21 +264,35 @@ local function useAvatar(ghost: Ghost, source: Model, folder: Instance)
 
 	-- Extras (vest, weapon...), rebuilt and welded by the server: shown or hidden as they
 	-- were worn. Hidden ones start hidden until the first pose.
-	local extras = {}
-	local extraFolder = avatar:FindFirstChild("QuaesitorExtras")
-	if extraFolder then
-		for _, group in extraFolder:GetChildren() do
-			local index = tonumber(group.Name)
-			if index then
-				local parts = {}
-				for _, descendant in group:GetDescendants() do
-					if descendant:IsA("BasePart") or descendant:IsA("Decal") then
-						(descendant :: any).LocalTransparencyModifier = 1
-						table.insert(parts, descendant)
+	-- Tools that needed a model of their own work the same way, by tool index.
+	local function hiddenGroups(name: string): { [number]: { Instance } }
+		local groups = {}
+		local holder = avatar:FindFirstChild(name)
+		if holder then
+			for _, group in holder:GetChildren() do
+				local index = tonumber(group.Name)
+				if index then
+					local parts = {}
+					for _, descendant in group:GetDescendants() do
+						if descendant:IsA("BasePart") or descendant:IsA("Decal") then
+							(descendant :: any).LocalTransparencyModifier = 1
+							table.insert(parts, descendant)
+						end
 					end
+					groups[index] = parts
 				end
-				extras[index] = parts
 			end
+		end
+		return groups
+	end
+	local extras = hiddenGroups("QuaesitorExtras")
+	local tools = hiddenGroups("QuaesitorTools")
+
+	-- Joints of the torso and arms, posed as recorded while a tool is held.
+	local motors = {}
+	for _, motor in avatar:GetDescendants() do
+		if motor:IsA("Motor6D") and motor.Part1 and POSED[motor.Part1.Name] then
+			table.insert(motors, motor)
 		end
 	end
 
@@ -303,7 +331,11 @@ local function useAvatar(ghost: Ghost, source: Model, folder: Instance)
 	ghost.root = root
 	ghost.markers = nil
 	ghost.extras = extras
+	ghost.tools = tools
+	ghost.motors = motors
 	ghost.outfit = nil
+	ghost.tool = nil
+	ghost.pose = nil
 	ghost.playing = nil
 	avatar.Parent = if ghost.visible then folder else nil
 	old:Destroy()
@@ -323,6 +355,44 @@ local function setOutfit(ghost: Ghost, outfit: number?)
 		for _, part in parts do
 			(part :: any).LocalTransparencyModifier = hidden
 		end
+	end
+end
+
+local function setTool(ghost: Ghost, tool: number?)
+	local index = if tool and tool > 0 then tool else nil
+	if index == ghost.tool then
+		return
+	end
+	ghost.tool = index
+	for i, parts in ghost.tools do
+		local hidden = if i == index then 0 else 1
+		for _, part in parts do
+			(part :: any).LocalTransparencyModifier = hidden
+		end
+	end
+end
+
+-- Puts the torso and arms in the recorded pose, over the walk or idle animation: run
+-- after the animations each frame (Stepped). Each joint gets the Transform that brings
+-- its part where it was against the root part.
+local function applyPose(ghost: Ghost)
+	local poses = ghost.track.poses
+	local pose = if ghost.pose and poses then poses[ghost.pose] else nil
+	local root = ghost.root
+	if not pose or not root or not ghost.visible then
+		return
+	end
+	local rootFrame = root.CFrame
+	for _, motor in ghost.motors do
+		local part0, part1 = motor.Part0, motor.Part1
+		local target = part1 and pose[part1.Name]
+		if not part0 or not target then
+			continue
+		end
+		local from = pose[part0.Name]
+		local frame0 = if from then rootFrame * CFrame.new(table.unpack(from)) else part0.CFrame
+		local frame1 = rootFrame * CFrame.new(table.unpack(target))
+		motor.Transform = motor.C0:Inverse() * frame0:Inverse() * frame1 * motor.C1
 	end
 end
 
@@ -852,6 +922,9 @@ function Replay.start(screen: ScreenGui, case: any, onStop: () -> (), request: (
 			elseif ghost.root then
 				ghost.root.CFrame = if dead then cf * LYING else cf
 				setOutfit(ghost, sample[OUTFIT])
+				setTool(ghost, sample[TOOL])
+				local pose = sample[POSE]
+				ghost.pose = if type(pose) == "number" and pose > 0 and not dead then pose else nil
 				local rate = if playing then speed else 0
 				if dead or isFlag(sample[FLAGS], SEATED) then
 					playAnimation(ghost, nil, 0)
@@ -953,6 +1026,17 @@ function Replay.start(screen: ScreenGui, case: any, onStop: () -> (), request: (
 		end)
 	)
 
+	-- Arms in the recorded pose, after the animations of the frame.
+	table.insert(
+		connections,
+		RunService.Stepped:Connect(function()
+			for _, ghost in ghosts do
+				if ghost.root and ghost.pose then
+					applyPose(ghost)
+				end
+			end
+		end)
+	)
 	table.insert(
 		connections,
 		RunService.RenderStepped:Connect(function(dt)
